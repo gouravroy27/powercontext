@@ -552,3 +552,72 @@ def test_cli_reports_verified_baseline_and_rejects_history_edits(draft, monkeypa
     monkeypatch.setattr(sys, "argv", ["schema_release.py", "check", "--base-ref", "refs/heads/missing-baseline"])
     assert schema.main() == 1
     assert "matches base" not in capsys.readouterr().out
+
+
+def test_freeze_rewrites_gateway_state_revisions_for_both_sources(tmp_path):
+    sample = {
+        "gateway_state": {
+            "revision": "v1_6_5",
+            "revisions": ["v1_6_5", "000"],
+            "sqlite_fingerprint": "d2b1",
+        },
+        "unrelated_list": ["000", "v1_6_5"],
+        "unrelated_value": "000",
+    }
+    rewritten = schema.rewrite_json(sample, {}, "v1_6_6")
+    assert rewritten["gateway_state"]["revision"] == "v1_6_5"
+    assert rewritten["gateway_state"]["revisions"] == ["v1_6_5", "v1_6_6"]
+    assert rewritten["unrelated_list"] == ["000", "v1_6_5"]
+    assert rewritten["unrelated_value"] == "000"
+
+    real_root = Path(__file__).resolve().parents[1]
+    copy_root = tmp_path / "repo"
+    shutil.copytree(real_root / schema.SERVER, copy_root / schema.SERVER)
+    shutil.copytree(real_root / schema.SOURCES, copy_root / schema.SOURCES)
+    shutil.copytree(real_root / "release", copy_root / "release")
+    (copy_root / "src/powercontext").mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(real_root / "pyproject.toml", copy_root / "pyproject.toml")
+    (copy_root / "src/powercontext/__init__.py").write_text('__version__ = "1.6.5"\n')
+    set_version(copy_root, "1.6.6")
+
+    assert schema.freeze(copy_root, "1.6.6") == "v1_6_6"
+
+    for manifest_rel in (
+        f"{schema.SERVER}/manifest.json",
+        f"{schema.SOURCES}/1.4.0/manifest.json",
+    ):
+        manifest = json.loads((copy_root / manifest_rel).read_text(encoding="utf-8"))
+        assert manifest["gateway_state"]["revisions"] == ["v1_6_5", "v1_6_6"]
+        assert "000" not in manifest["sqlite_fingerprints"]
+
+    from powercontext.builtin.runtime.config import BuiltinConfig
+    from powercontext.builtin.runtime.processing_registry import canonical_processing_manifest
+
+    bundle = MigrationBundle(copy_root / schema.SERVER, gateway_state=True)
+    assert bundle.head == "v1_6_6"
+    source_140 = MigrationBundle(
+        copy_root / schema.SERVER,
+        source_directory=copy_root / schema.SOURCES / "1.4.0",
+        gateway_state=True,
+    )
+    assert source_140.head == "v1_6_6"
+    db = tmp_path / "gateway-166.db"
+    runner = SQLiteMigrationRunner(
+        db,
+        bundle,
+        source_bundles=(source_140,),
+        configuration={
+            "processing_manifest": canonical_processing_manifest(BuiltinConfig()),
+            "gateway_state": True,
+        },
+    )
+    plan = runner.plan(backup_policy="skip")
+    assert plan.target_revision == "v1_6_6"
+    runner.apply(
+        plan_id=plan.plan_id,
+        accepted=True,
+        maintenance_confirmed=True,
+        backup_policy="skip",
+        accept_no_backup=True,
+    )
+    runner.verify()

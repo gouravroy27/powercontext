@@ -227,7 +227,7 @@ def rewrite_json(value, names: dict[str, str], revision: str, field: str = ""):
     }
     identity_values = {"sqlite_baselines", "retained_revisions"}
     if isinstance(value, str):
-        if value == DRAFT and field in identity_fields | identity_values:
+        if value == DRAFT and field in identity_fields | identity_values | {"gateway_state.revisions"}:
             return revision
         if field == "statements" and value.startswith("@"):
             module, separator, operation = value[1:].partition(":")
@@ -243,7 +243,12 @@ def rewrite_json(value, names: dict[str, str], revision: str, field: str = ""):
             if new_key in result:
                 message = f"Freezing would duplicate JSON key {new_key}"
                 raise ValueError(message)
-            result[new_key] = rewrite_json(item, names, revision, field if field in identity_values else key)
+            child_field = (
+                "gateway_state.revisions"
+                if field == "gateway_state" and key == "revisions"
+                else (field if field in identity_values else key)
+            )
+            result[new_key] = rewrite_json(item, names, revision, child_field)
         return result
     return value
 
